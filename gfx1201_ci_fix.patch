@@ -1,0 +1,122 @@
+diff --git a/testing/python/language/test_tilelang_language_tma_gather_scatter.py b/testing/python/language/test_tilelang_language_tma_gather_scatter.py
+index 50634c67..7eb6fb56 100644
+--- a/testing/python/language/test_tilelang_language_tma_gather_scatter.py
++++ b/testing/python/language/test_tilelang_language_tma_gather_scatter.py
+@@ -15,6 +15,10 @@ def _has_sm100():
+         return False
+     if not torch.cuda.is_available():
+         return False
++    # ROCm/HIP reports (12, 0) for gfx1201 which looks like major>=10 but is
++    # not an NVIDIA Blackwell GPU.  Exclude ROCm builds explicitly.
++    if torch.version.hip is not None:
++        return False
+     major, _ = torch.cuda.get_device_capability(0)
+     return major >= 10
+ 
+diff --git a/tilelang/env.py b/tilelang/env.py
+index dcdb17f6..55a9eeec 100644
+--- a/tilelang/env.py
++++ b/tilelang/env.py
+@@ -42,6 +42,21 @@ if not os.path.exists(THIRD_PARTY_ROOT):
+     THIRD_PARTY_ROOT = os.path.join(tl_dev_root, "3rdparty")
+     logger.warning(f"Loading tilelang libs from dev root: {dev_lib_root}")
+ 
++    # When tilelang is editable-installed, the compiled .so files are copied to
++    # site-packages/tilelang/lib/ with RPATH pointing to the pip-installed tvm_ffi.
++    # Using build/lib as TVM_LIBRARY_PATH causes tvm/base.py to load
++    # build/lib/libtvm_runtime.so, whose RPATH pulls in a second libtvm_ffi.so
++    # (compiled separately), triggering "TypeAttr already registered" FFI errors.
++    # Prefer the installed lib dir so all .so files share a single libtvm_ffi.
++    try:
++        import importlib.metadata as _im
++        _dist = _im.distribution("tilelang")
++        _installed_lib = pathlib.Path(_dist._path).parent / "tilelang" / "lib"
++        if _installed_lib.is_dir() and str(_installed_lib) not in TL_LIBS:
++            TL_LIBS = [str(_installed_lib)] + TL_LIBS
++    except Exception:
++        pass
++
+ assert TL_LIBS and all(os.path.exists(i) for i in TL_LIBS), f"tilelang lib root do not exists: {TL_LIBS}"
+ 
+ for lib in TL_LIBS:
+diff --git a/tilelang/jit/adapter/tvm_ffi.py b/tilelang/jit/adapter/tvm_ffi.py
+index 3d3309c8..da2e6a64 100644
+--- a/tilelang/jit/adapter/tvm_ffi.py
++++ b/tilelang/jit/adapter/tvm_ffi.py
+@@ -26,6 +26,36 @@ from tilelang.language.dtypes import dtype
+ 
+ COMPILE_ARGS = {}
+ 
++
++def _torch_to_tvm_tensor_no_dlpack(tensor: "torch.Tensor", tvm_dtype: "str | None"):
++    """Convert a torch.Tensor whose dtype lacks DLPack support to a TVM Tensor.
++
++    Some dtypes (FP8 on ROCm, FP4-packed) cannot be passed through
++    ``torch.utils.dlpack.to_dlpack``.  This helper works around that by:
++    1. Viewing the tensor as ``int8`` (same underlying bytes).
++    2. Creating a TVM tensor from the ``int8`` view via ``from_dlpack``.
++    3. For 8-bit float types (FP8): calling ``_create_view`` to reinterpret
++       the bytes with the correct float8 dtype so the kernel's dtype check passes.
++       Sub-byte types (FP4-packed, etc.) store as int8 in TVM, so step 3 is
++       skipped for them — the int8 view passes the kernel's dtype check directly.
++    """
++    from tvm_ffi import from_dlpack as _from_dlpack
++    from tvm_ffi.core import DataType as _DataType
++
++    int8_view = tensor.view(torch.int8)
++    tvm_int8 = _from_dlpack(int8_view)
++    if tvm_dtype is not None and tvm_dtype != "int8":
++        try:
++            dt = _DataType(tvm_dtype)
++            # Only reinterpret for 8-bit types (FP8); sub-byte types use int8 storage.
++            if dt.bits >= 8:
++                shape = tuple(int(s) for s in tensor.shape)
++                return tvm_int8._create_view(shape, tvm_dtype)
++        except Exception:
++            pass
++    return tvm_int8
++
++
+ if sys.platform == "darwin":
+     from torch.utils import cpp_extension
+ 
+@@ -147,7 +177,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
+                         dynamic_symbolic_map[stride] = (1, i, j, stride_scale)
+         return dynamic_symbolic_map
+ 
+-    def _convert_torch_func(self) -> Callable[..., Any]:
++    def _convert_torch_func(self) -> Callable[..., Any]:  # noqa: C901
+         # Capture thunks that reflect Torch's current stream and device.
+         # These are evaluated at call time to align TVM execution with the
+         # caller's active PyTorch stream/device.
+@@ -248,6 +278,21 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
+                 else:
+                     tensor = inputs[ins_idx]
+                     ins_idx += 1
++                    # Some torch dtypes (FP8, FP4-packed) don't support the DLPack
++                    # protocol that tvm_ffi uses when accepting torch.Tensor arguments.
++                    # Work around by converting to an equivalent TVM tensor:
++                    #  - Sub-byte (element_size < 1): storage dtype is int8, so view
++                    #    as int8 — the kernel sees correct bytes, dtype check passes
++                    #    because the TVM buffer dtype is also an int8-backed type.
++                    #  - 8-bit float (FP8): dlpack is unsupported on some platforms
++                    #    (e.g., ROCm).  View as int8, create a TVM tensor from it,
++                    #    then reinterpret to the target float8 dtype via _create_view.
++                    if isinstance(tensor, torch.Tensor):
++                        try:
++                            torch.utils.dlpack.to_dlpack(tensor)
++                        except BufferError:
++                            tvm_dtype = expected_dtype_strs[i]
++                            tensor = _torch_to_tvm_tensor_no_dlpack(tensor, tvm_dtype)
+                 tensor_list.append(tensor)
+ 
+             executable(*tensor_list)
+diff --git a/tilelang/utils/target.py b/tilelang/utils/target.py
+index c3dac85d..68c22c11 100644
+--- a/tilelang/utils/target.py
++++ b/tilelang/utils/target.py
+@@ -1,3 +1,3 @@
+ from tilelang.backend.target import determine_target  # noqa: F401
+ from tilelang.cuda.target import target_is_cuda  # noqa: F401
+-from tilelang.rocm.target import target_is_cdna, target_is_gfx950, target_is_rdna  # noqa: F401
++from tilelang.rocm.target import target_get_rdna_generation, target_is_cdna, target_is_gfx950, target_is_rdna  # noqa: F401
